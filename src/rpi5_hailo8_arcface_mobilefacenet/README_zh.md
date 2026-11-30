@@ -52,8 +52,11 @@ Hailo 官方示例：
 - Alice 1 与 Anna 1：不同人的图片。
 
 也可以上传自己的两张单人正脸 JPEG/PNG。页面只显示余弦相似度，不直接给出
-“同一人/不同人”结论；生产环境阈值需要根据摄像头、人脸裁剪对齐流程和部署
-数据进行标定。
+固定的通用判断。页面启动时会运行 Alice/Anna 共六张官方图片，利用 6 组同人
+样本和 9 组异人样本生成一个可调节的演示阈值，并显示“可能同一人/可能不同人”。
+
+这个标签仅用于演示。生产环境必须使用实际摄像头、人脸裁剪对齐流程和部署数据
+重新标定，不能把演示阈值用于门禁、身份认证或其他安全场景。
 
 使用 USB 摄像头时挂载 `/dev/video0`，并把 `--video_path ...` 换成
 `--camera_id 0`。
@@ -86,7 +89,7 @@ curl -X POST "http://<开发板IP>:8000/api/models/arcface_mobilefacenet/compare
 响应包含 `similarity`、`distance` 和 `dimension`，不会使用未经标定的阈值
 直接判断是否为同一人。
 
-同一个 Web 界面还提供 MJPEG 预览、上传视频离线分析和摄像头模式。
+同一个 Web 界面还保留上传视频处理功能。
 
 ## 实现说明
 
@@ -99,6 +102,8 @@ curl -X POST "http://<开发板IP>:8000/api/models/arcface_mobilefacenet/compare
 - 使用余弦相似度做比对时，特征向量由客户端做 L2 归一化。
 - 内置 Alice/Anna 图片来自 Hailo 官方 `hailo-apps` 人脸识别资源，来源与许可
   记录在 `demo/ATTRIBUTION.md`。
+- `/api/models/arcface_mobilefacenet/calibrate` 使用六张官方图片生成可调节的演示
+  阈值；该数值不是通用 ArcFace 阈值。
 - 当前独立模块要求图片中只有一张较大、居中的人脸；Hailo 官方完整流程会先做
   人脸检测和关键点对齐，再执行 ArcFace。
 

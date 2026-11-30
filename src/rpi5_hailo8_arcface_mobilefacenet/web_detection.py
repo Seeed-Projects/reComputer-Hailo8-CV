@@ -63,7 +63,14 @@ DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo")
 DEMO_IMAGES = {
     "alice_1.jpeg": "Hailo official sample: Alice 1",
     "alice_2.jpeg": "Hailo official sample: Alice 2",
+    "alice_3.jpeg": "Hailo official sample: Alice 3",
     "anna_1.jpeg": "Hailo official sample: Anna 1",
+    "anna_2.jpeg": "Hailo official sample: Anna 2",
+    "anna_3.jpeg": "Hailo official sample: Anna 3",
+}
+DEMO_IDENTITIES = {
+    "Alice": ("alice_1.jpeg", "alice_2.jpeg", "alice_3.jpeg"),
+    "Anna": ("anna_1.jpeg", "anna_2.jpeg", "anna_3.jpeg"),
 }
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -287,6 +294,8 @@ async def download_video(filename: str):
 
 _global_model = None
 _global_co_helper = None
+_inference_lock = threading.Lock()
+_demo_embedding_cache = {}
 
 
 def _decode_image_bytes(contents):
@@ -323,7 +332,8 @@ async def _read_face_input(upload, demo_name, field_name):
 def _extract_embedding(image):
     if _global_model is None or _global_co_helper is None:
         raise HTTPException(status_code=503, detail="Model not initialized")
-    outputs = _global_model.run(preprocess_frame(image, _global_co_helper))
+    with _inference_lock:
+        outputs = _global_model.run(preprocess_frame(image, _global_co_helper))
     embedding = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
     if embedding is None:
         raise HTTPException(status_code=500, detail="Model returned no embedding")
@@ -337,9 +347,106 @@ def _normalize_embedding(embedding):
     return embedding / norm
 
 
+def _cosine_similarity(first, second):
+    similarity = float(np.dot(first, second))
+    return float(np.clip(similarity, -1.0, 1.0))
+
+
+def _get_demo_embedding(filename):
+    cached = _demo_embedding_cache.get(filename)
+    if cached is not None:
+        return cached
+    image = cv2.imread(_demo_image_path(filename), cv2.IMREAD_COLOR)
+    if image is None:
+        raise HTTPException(status_code=500, detail=f"Cannot read {filename}")
+    embedding = _normalize_embedding(_extract_embedding(image))
+    _demo_embedding_cache[filename] = embedding
+    return embedding
+
+
+def _select_demo_threshold(positive_scores, negative_scores):
+    """Select a demo-only threshold using balanced error on bundled samples."""
+    min_positive = min(positive_scores)
+    max_negative = max(negative_scores)
+    if min_positive > max_negative:
+        return (min_positive + max_negative) / 2.0, 0.0, True
+
+    all_scores = sorted(set(positive_scores + negative_scores))
+    candidates = [-1.0]
+    candidates.extend(
+        (left + right) / 2.0 for left, right in zip(all_scores, all_scores[1:])
+    )
+    candidates.append(1.0)
+
+    best = None
+    for threshold in candidates:
+        false_negative_rate = sum(score < threshold for score in positive_scores) / len(
+            positive_scores
+        )
+        false_positive_rate = sum(score >= threshold for score in negative_scores) / len(
+            negative_scores
+        )
+        balanced_error = (false_negative_rate + false_positive_rate) / 2.0
+        candidate = (balanced_error, abs(false_negative_rate - false_positive_rate), threshold)
+        if best is None or candidate < best:
+            best = candidate
+    return best[2], best[0], False
+
+
 @app.get("/api/demo/{filename}")
 async def demo_image(filename: str):
     return FileResponse(_demo_image_path(filename), media_type="image/jpeg")
+
+
+@app.post("/api/models/arcface_mobilefacenet/calibrate")
+async def calibrate_demo_threshold():
+    """Calibrate a non-production threshold from the bundled Hailo examples."""
+    embeddings = {
+        filename: _get_demo_embedding(filename) for filename in DEMO_IMAGES
+    }
+
+    positive_scores = []
+    for filenames in DEMO_IDENTITIES.values():
+        for index, first in enumerate(filenames):
+            for second in filenames[index + 1 :]:
+                positive_scores.append(
+                    _cosine_similarity(embeddings[first], embeddings[second])
+                )
+
+    negative_scores = []
+    alice_files = DEMO_IDENTITIES["Alice"]
+    anna_files = DEMO_IDENTITIES["Anna"]
+    for alice in alice_files:
+        for anna in anna_files:
+            negative_scores.append(
+                _cosine_similarity(embeddings[alice], embeddings[anna])
+            )
+
+    threshold, balanced_error, separated = _select_demo_threshold(
+        positive_scores, negative_scores
+    )
+    return {
+        "success": True,
+        "recommended_threshold": threshold,
+        "same_person": {
+            "pairs": len(positive_scores),
+            "minimum": min(positive_scores),
+            "maximum": max(positive_scores),
+            "mean": float(np.mean(positive_scores)),
+        },
+        "different_people": {
+            "pairs": len(negative_scores),
+            "minimum": min(negative_scores),
+            "maximum": max(negative_scores),
+            "mean": float(np.mean(negative_scores)),
+        },
+        "separated": separated,
+        "balanced_error": balanced_error,
+        "note": (
+            "Demo-only threshold derived from six bundled Hailo samples. "
+            "Do not use it for access control or production identity decisions."
+        ),
+    }
 
 
 @app.post("/api/models/arcface_mobilefacenet/compare")
@@ -359,8 +466,7 @@ async def compare_faces(
 
     reference_embedding = _normalize_embedding(_extract_embedding(reference_image))
     candidate_embedding = _normalize_embedding(_extract_embedding(candidate_image))
-    similarity = float(np.dot(reference_embedding, candidate_embedding))
-    similarity = float(np.clip(similarity, -1.0, 1.0))
+    similarity = _cosine_similarity(reference_embedding, candidate_embedding)
 
     return {
         "success": True,
@@ -593,6 +699,8 @@ async def index():
           .demo-actions { margin: 16px 0; }
           .result-box { margin-top: 20px; padding: 18px; border: 1px solid #00e676; border-radius: 8px; background: #15351f; }
           .similarity { color: #00e676; font-size: 2rem; font-family: monospace; font-weight: bold; }
+          .threshold-panel { margin-top: 18px; padding: 16px; background: #202020; border-radius: 8px; }
+          .decision { margin-top: 12px; font-size: 1.25rem; font-weight: bold; }
           .hint { color: #aaa; line-height: 1.5; }
           @media (max-width: 720px) { .compare-grid { grid-template-columns: 1fr; } }
         </style>
@@ -604,7 +712,6 @@ async def index():
 
           <div class="tabs">
             <div class="tab active" onclick="showTab('compare', this)">Face Comparison</div>
-            <div class="tab" onclick="showTab('realtime', this)">Real-time Embedding</div>
             <div class="tab" onclick="showTab('analysis', this)">Local Video Processing</div>
           </div>
 
@@ -633,17 +740,16 @@ async def index():
 
               <button id="compareButton" class="btn" onclick="compareFaces()">Compare embeddings</button>
               <div id="compareResult" class="result-box" style="display:none"></div>
-              <p class="hint">The result is cosine similarity only. This demo deliberately does not claim an identity match because a production threshold must be calibrated for the camera, crop/alignment pipeline, and deployment data.</p>
-            </div>
-          </div>
-
-          <div id="realtime" class="tab-content">
-            <div class="video-box">
-              <img id="streamImg" style="max-width: 100%; height: auto;">
-            </div>
-
-            <div class="controls">
-              ArcFace returns one 512D embedding for each frame. Use a close, centered, single face; this standalone module does not detect or align faces.
+              <div class="threshold-panel">
+                <label for="thresholdSlider"><strong>Demo similarity threshold</strong></label>
+                <div class="slider-container">
+                  <input type="range" id="thresholdSlider" min="-1" max="1" step="0.001" value="0" disabled oninput="updateThreshold()">
+                  <span id="thresholdValue" class="value-display">calibrating</span>
+                </div>
+                <button id="calibrateButton" class="btn" onclick="calibrateThreshold()">Recalibrate with official samples</button>
+                <div id="calibrationSummary" class="hint">Running six official Hailo samples on this device...</div>
+              </div>
+              <p class="hint">The threshold is derived from six bundled Hailo sample images on this device. It is useful for this demonstration only and must not be used for access control, authentication, or production biometric decisions.</p>
             </div>
           </div>
 
@@ -684,6 +790,8 @@ async def index():
 
         <script>
           let selectedDemos = { reference: null, candidate: null };
+          let demoThreshold = null;
+          let lastComparison = null;
 
           function showTab(tabId, tabElement) {
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
@@ -691,12 +799,7 @@ async def index():
             document.getElementById(tabId).classList.add('active');
             tabElement.classList.add('active');
 
-            if (tabId === 'realtime') {
-                document.getElementById('streamImg').src = '/api/video_feed';
-            } else {
-                document.getElementById('streamImg').src = '';
-                if (tabId === 'analysis') refreshFileList();
-            }
+            if (tabId === 'analysis') refreshFileList();
           }
 
           function setPreview(side, src, label) {
@@ -721,6 +824,52 @@ async def index():
             compareFaces();
           }
 
+          function renderComparison(data) {
+            const result = document.getElementById('compareResult');
+            const decision = demoThreshold === null
+              ? '<div class="decision hint">Threshold calibration is still running.</div>'
+              : data.similarity >= demoThreshold
+                ? '<div class="decision" style="color:#00e676">At or above demo threshold · likely same person</div>'
+                : '<div class="decision" style="color:#ffb74d">Below demo threshold · likely different people</div>';
+            result.innerHTML = `
+              <div>Cosine similarity</div>
+              <div class="similarity">${data.similarity.toFixed(4)}</div>
+              ${decision}
+              <div class="hint">Distance: ${data.distance.toFixed(4)} · Embedding: ${data.dimension}D</div>
+              <div class="hint">${data.reference} ↔ ${data.candidate}</div>
+            `;
+          }
+
+          function updateThreshold() {
+            const slider = document.getElementById('thresholdSlider');
+            demoThreshold = parseFloat(slider.value);
+            document.getElementById('thresholdValue').innerText = demoThreshold.toFixed(3);
+            if (lastComparison) renderComparison(lastComparison);
+          }
+
+          async function calibrateThreshold() {
+            const button = document.getElementById('calibrateButton');
+            const summary = document.getElementById('calibrationSummary');
+            const slider = document.getElementById('thresholdSlider');
+            button.disabled = true;
+            summary.innerText = 'Running six official Hailo samples on this device...';
+            try {
+              const response = await fetch('/api/models/arcface_mobilefacenet/calibrate', { method: 'POST' });
+              const data = await response.json();
+              if (!response.ok || !data.success) throw new Error(data.detail || data.message || 'Calibration failed');
+              slider.disabled = false;
+              slider.value = data.recommended_threshold;
+              updateThreshold();
+              const overlap = data.separated ? 'The bundled sample ranges are separated.' : 'The bundled sample ranges overlap; balanced-error selection was used.';
+              summary.innerText = `Recommended ${data.recommended_threshold.toFixed(4)} · same-person range ${data.same_person.minimum.toFixed(4)}–${data.same_person.maximum.toFixed(4)} · different-person range ${data.different_people.minimum.toFixed(4)}–${data.different_people.maximum.toFixed(4)} · ${overlap}`;
+            } catch (error) {
+              summary.innerText = 'Calibration failed: ' + error.message;
+              document.getElementById('thresholdValue').innerText = 'unavailable';
+            } finally {
+              button.disabled = false;
+            }
+          }
+
           async function compareFaces() {
             const referenceFile = document.getElementById('referenceInput').files[0];
             const candidateFile = document.getElementById('candidateInput').files[0];
@@ -743,12 +892,8 @@ async def index():
               const response = await fetch('/api/models/arcface_mobilefacenet/compare', { method: 'POST', body: formData });
               const data = await response.json();
               if (!response.ok || !data.success) throw new Error(data.detail || data.message || 'Comparison failed');
-              result.innerHTML = `
-                <div>Cosine similarity</div>
-                <div class="similarity">${data.similarity.toFixed(4)}</div>
-                <div class="hint">Distance: ${data.distance.toFixed(4)} · Embedding: ${data.dimension}D</div>
-                <div class="hint">${data.reference} ↔ ${data.candidate}</div>
-              `;
+              lastComparison = data;
+              renderComparison(data);
             } catch (error) {
               result.innerHTML = '<span style="color:#ff5252">' + error.message + '</span>';
             } finally {
@@ -845,6 +990,8 @@ async def index():
           fetch('/api/video/status').then(res => res.json()).then(data => {
             if (data.is_processing) startStatusPolling();
           });
+
+          calibrateThreshold();
         </script>
       </body>
     </html>

@@ -54,9 +54,14 @@ Hailo examples:
 - Alice 1 vs Anna 1: images of different people.
 
 You can also upload your own two single-face JPEG/PNG images. The response is a
-cosine-similarity value, not an identity decision. Production thresholds must
-be calibrated for the camera, face crop/alignment pipeline, and deployment
-data.
+cosine-similarity value. At startup, the page runs all six bundled Alice/Anna
+images and recommends a demo threshold from six same-person pairs and nine
+different-person pairs. The threshold remains adjustable in the browser.
+
+The resulting “likely same/different” label is only a demonstration. Production
+thresholds must be calibrated with representative camera, face
+crop/alignment, and deployment data; do not use the demo threshold for access
+control or authentication.
 
 For a USB camera, mount `/dev/video0` and replace `--video_path ...` with
 `--camera_id 0`.
@@ -89,8 +94,7 @@ curl -X POST "http://<PI_IP>:8000/api/models/arcface_mobilefacenet/compare" \
 The response contains `similarity`, `distance`, and `dimension`. It does not
 apply an uncalibrated same-person threshold.
 
-The service also exposes MJPEG preview, uploaded-video analysis, and camera
-mode through the same web UI.
+The service also exposes uploaded-video processing through the same web UI.
 
 ## Implementation notes
 
@@ -106,6 +110,9 @@ mode through the same web UI.
   used for verification.
 - The bundled Alice/Anna examples come from Hailo's official `hailo-apps`
   face-recognition resources. See `demo/ATTRIBUTION.md`.
+- `/api/models/arcface_mobilefacenet/calibrate` derives the adjustable demo
+  threshold from the six official samples. It is not a universal ArcFace
+  threshold.
 - This standalone module expects one close, centered face. Hailo's full face
   recognition pipeline uses a face detector and landmark alignment first.
 

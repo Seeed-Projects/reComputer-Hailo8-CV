@@ -23,14 +23,17 @@ Hardware acceptance on Raspberry Pi 5 + Hailo-8:
 3. Check that the first inference logs the input vstream
    `arcface_mobilefacenet/input_layer1` and the embedding output (expected
    `arcface_mobilefacenet/fc1`, 512 values).
-4. Start the default web-only demo and compare Alice 1 with Alice 2, then Alice
-   1 with Anna 1. Confirm both requests return finite cosine similarity values.
-5. Send a face image to the prediction endpoint and check that the response
+4. Start the default web-only demo and confirm calibration processes all six
+   official samples, returning 6 same-person and 9 different-person pairs.
+5. Compare Alice 1 with Alice 2, then Alice 1 with Anna 1. Confirm both requests
+   return finite cosine similarity values and the adjustable threshold updates
+   the demo label.
+6. Send a face image to the prediction endpoint and check that the response
    contains 512 finite floats.
-6. Verify that the same-person official pair scores higher than the
+7. Verify that the same-person official pair scores higher than the
    different-person pair. Do not treat either value as a production identity
    threshold without deployment-specific calibration.
-7. Test camera mode with `/dev/video0` mounted.
+8. Test camera mode with `/dev/video0` mounted if using the retained CLI mode.
 
 Status: static checks pass; hardware steps above are pending an on-device run.
 Static compilation is not a substitute for the CM5 + Hailo-8 acceptance test.
