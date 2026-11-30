@@ -4,7 +4,8 @@
 向量。应用结构复用 CenterPose 模板（FastAPI 服务、MJPEG 预览、离线视频分析、
 USB 摄像头），只替换 ArcFace 的预处理和单输出后处理。
 
-人脸比对由客户端完成：服务只返回上传图片的特征向量，不保存人脸库。
+网页演示会分别提取两张图片的特征向量，执行 L2 归一化并返回余弦相似度。
+服务不保存人脸库，也不会使用未经实机标定的固定阈值直接判断身份。
 
 ## 兼容性
 
@@ -31,7 +32,7 @@ sudo docker build -f docker/hailo8/arcface_mobilefacenet.dockerfile \
   src/rpi5_hailo8_arcface_mobilefacenet
 ```
 
-## 运行内置演示视频
+## 运行人脸比对演示
 
 ```bash
 sudo docker run --rm --privileged --net=host \
@@ -41,10 +42,18 @@ sudo docker run --rm --privileged --net=host \
   arcface_mobilefacenet:latest \
   python web_detection.py \
     --model_path model/arcface_mobilefacenet.hef \
-    --video_path video/test.mp4
+    --camera_id -1
 ```
 
-浏览器打开 `http://<开发板IP>:8000`。
+浏览器打开 `http://<开发板IP>:8000`。**Face Comparison** 页面内置两组
+Hailo 官方示例：
+
+- Alice 1 与 Alice 2：同一个人的两张图片；
+- Alice 1 与 Anna 1：不同人的图片。
+
+也可以上传自己的两张单人正脸 JPEG/PNG。页面只显示余弦相似度，不直接给出
+“同一人/不同人”结论；生产环境阈值需要根据摄像头、人脸裁剪对齐流程和部署
+数据进行标定。
 
 使用 USB 摄像头时挂载 `/dev/video0`，并把 `--video_path ...` 换成
 `--camera_id 0`。
@@ -66,6 +75,17 @@ curl -X POST "http://<开发板IP>:8000/api/models/arcface_mobilefacenet/predict
 }
 ```
 
+比较两张图片：
+
+```bash
+curl -X POST "http://<开发板IP>:8000/api/models/arcface_mobilefacenet/compare" \
+  -F "reference=@face_a.jpg" \
+  -F "candidate=@face_b.jpg"
+```
+
+响应包含 `similarity`、`distance` 和 `dimension`，不会使用未经标定的阈值
+直接判断是否为同一人。
+
 同一个 Web 界面还提供 MJPEG 预览、上传视频离线分析和摄像头模式。
 
 ## 实现说明
@@ -77,6 +97,10 @@ curl -X POST "http://<开发板IP>:8000/api/models/arcface_mobilefacenet/predict
 - 首次推理会打印全部 vstream 名称和 shape，便于在实机上核对输出映射。
 - `--class_path` 仅为兼容命令行保留，ArcFace 没有类别表，参数会被忽略。
 - 使用余弦相似度做比对时，特征向量由客户端做 L2 归一化。
+- 内置 Alice/Anna 图片来自 Hailo 官方 `hailo-apps` 人脸识别资源，来源与许可
+  记录在 `demo/ATTRIBUTION.md`。
+- 当前独立模块要求图片中只有一张较大、居中的人脸；Hailo 官方完整流程会先做
+  人脸检测和关键点对齐，再执行 ArcFace。
 
 ## 故障排查
 

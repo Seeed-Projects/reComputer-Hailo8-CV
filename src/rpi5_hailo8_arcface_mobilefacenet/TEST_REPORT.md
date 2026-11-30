@@ -23,11 +23,13 @@ Hardware acceptance on Raspberry Pi 5 + Hailo-8:
 3. Check that the first inference logs the input vstream
    `arcface_mobilefacenet/input_layer1` and the embedding output (expected
    `arcface_mobilefacenet/fc1`, 512 values).
-4. Confirm the demo video plays with the "ArcFace embedding: 512D" overlay.
+4. Start the default web-only demo and compare Alice 1 with Alice 2, then Alice
+   1 with Anna 1. Confirm both requests return finite cosine similarity values.
 5. Send a face image to the prediction endpoint and check that the response
    contains 512 finite floats.
-6. Verify similarity: two images of the same face should score higher than two
-   different faces (client-side cosine similarity).
+6. Verify that the same-person official pair scores higher than the
+   different-person pair. Do not treat either value as a production identity
+   threshold without deployment-specific calibration.
 7. Test camera mode with `/dev/video0` mounted.
 
 Status: static checks pass; hardware steps above are pending an on-device run.

@@ -5,8 +5,9 @@ Hailo-8 accelerator. It reuses the CenterPose application template (FastAPI
 service, MJPEG preview, offline video analysis, USB camera support) with
 ArcFace-specific preprocessing and a single-output embedding post-process.
 
-Face comparison is performed by the client: the service returns the embedding
-for an uploaded image and does not keep a face database.
+The web demo compares two images by L2-normalizing their embeddings and
+reporting cosine similarity. It does not keep a face database and deliberately
+does not apply a hard-coded identity threshold.
 
 ## Compatibility
 
@@ -33,7 +34,7 @@ sudo docker build -f docker/hailo8/arcface_mobilefacenet.dockerfile \
   src/rpi5_hailo8_arcface_mobilefacenet
 ```
 
-## Run the demo video
+## Run the face-comparison demo
 
 ```bash
 sudo docker run --rm --privileged --net=host \
@@ -43,10 +44,19 @@ sudo docker run --rm --privileged --net=host \
   arcface_mobilefacenet:latest \
   python web_detection.py \
     --model_path model/arcface_mobilefacenet.hef \
-    --video_path video/test.mp4
+    --camera_id -1
 ```
 
-Open `http://<PI_IP>:8000`.
+Open `http://<PI_IP>:8000`. The **Face Comparison** tab includes two official
+Hailo examples:
+
+- Alice 1 vs Alice 2: two images of the same person.
+- Alice 1 vs Anna 1: images of different people.
+
+You can also upload your own two single-face JPEG/PNG images. The response is a
+cosine-similarity value, not an identity decision. Production thresholds must
+be calibrated for the camera, face crop/alignment pipeline, and deployment
+data.
 
 For a USB camera, mount `/dev/video0` and replace `--video_path ...` with
 `--camera_id 0`.
@@ -68,6 +78,17 @@ curl -X POST "http://<PI_IP>:8000/api/models/arcface_mobilefacenet/predict" \
 }
 ```
 
+Compare two images:
+
+```bash
+curl -X POST "http://<PI_IP>:8000/api/models/arcface_mobilefacenet/compare" \
+  -F "reference=@face_a.jpg" \
+  -F "candidate=@face_b.jpg"
+```
+
+The response contains `similarity`, `distance`, and `dimension`. It does not
+apply an uncalibrated same-person threshold.
+
 The service also exposes MJPEG preview, uploaded-video analysis, and camera
 mode through the same web UI.
 
@@ -83,6 +104,10 @@ mode through the same web UI.
   class label table.
 - The embedding is L2-normalized on the client side when cosine similarity is
   used for verification.
+- The bundled Alice/Anna examples come from Hailo's official `hailo-apps`
+  face-recognition resources. See `demo/ATTRIBUTION.md`.
+- This standalone module expects one close, centered face. Hailo's full face
+  recognition pipeline uses a face detector and landmark alignment first.
 
 ## Troubleshooting
 

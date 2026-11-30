@@ -59,6 +59,12 @@ det_config = DetectionConfig()
 
 UPLOAD_DIR = "workspace/uploads"
 OUTPUT_DIR = "workspace/outputs"
+DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo")
+DEMO_IMAGES = {
+    "alice_1.jpeg": "Hailo official sample: Alice 1",
+    "alice_2.jpeg": "Hailo official sample: Alice 2",
+    "anna_1.jpeg": "Hailo official sample: Anna 1",
+}
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -282,6 +288,90 @@ async def download_video(filename: str):
 _global_model = None
 _global_co_helper = None
 
+
+def _decode_image_bytes(contents):
+    image = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise HTTPException(status_code=400, detail="Cannot decode image")
+    return image
+
+
+def _demo_image_path(filename):
+    if filename not in DEMO_IMAGES:
+        raise HTTPException(status_code=404, detail="Unknown demo image")
+    path = os.path.join(DEMO_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Demo image is missing")
+    return path
+
+
+async def _read_face_input(upload, demo_name, field_name):
+    if upload is not None:
+        return _decode_image_bytes(await upload.read()), upload.filename or field_name
+    if demo_name:
+        path = _demo_image_path(demo_name)
+        image = cv2.imread(path, cv2.IMREAD_COLOR)
+        if image is None:
+            raise HTTPException(status_code=500, detail=f"Cannot read {demo_name}")
+        return image, DEMO_IMAGES[demo_name]
+    raise HTTPException(
+        status_code=400,
+        detail=f"Provide {field_name} as an uploaded image or official demo image",
+    )
+
+
+def _extract_embedding(image):
+    if _global_model is None or _global_co_helper is None:
+        raise HTTPException(status_code=503, detail="Model not initialized")
+    outputs = _global_model.run(preprocess_frame(image, _global_co_helper))
+    embedding = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
+    if embedding is None:
+        raise HTTPException(status_code=500, detail="Model returned no embedding")
+    return np.asarray(embedding, dtype=np.float32).reshape(-1)
+
+
+def _normalize_embedding(embedding):
+    norm = float(np.linalg.norm(embedding))
+    if not np.isfinite(norm) or norm <= 0:
+        raise HTTPException(status_code=500, detail="Invalid zero-length embedding")
+    return embedding / norm
+
+
+@app.get("/api/demo/{filename}")
+async def demo_image(filename: str):
+    return FileResponse(_demo_image_path(filename), media_type="image/jpeg")
+
+
+@app.post("/api/models/arcface_mobilefacenet/compare")
+async def compare_faces(
+    reference: Optional[UploadFile] = File(None),
+    candidate: Optional[UploadFile] = File(None),
+    reference_demo: Optional[str] = Form(None),
+    candidate_demo: Optional[str] = Form(None),
+):
+    """Compare two single-face images without applying an uncalibrated identity threshold."""
+    reference_image, reference_source = await _read_face_input(
+        reference, reference_demo, "reference"
+    )
+    candidate_image, candidate_source = await _read_face_input(
+        candidate, candidate_demo, "candidate"
+    )
+
+    reference_embedding = _normalize_embedding(_extract_embedding(reference_image))
+    candidate_embedding = _normalize_embedding(_extract_embedding(candidate_image))
+    similarity = float(np.dot(reference_embedding, candidate_embedding))
+    similarity = float(np.clip(similarity, -1.0, 1.0))
+
+    return {
+        "success": True,
+        "reference": reference_source,
+        "candidate": candidate_source,
+        "similarity": similarity,
+        "distance": 1.0 - similarity,
+        "dimension": int(reference_embedding.size),
+        "note": "Cosine similarity only; no identity threshold is applied.",
+    }
+
 @app.post("/api/models/arcface_mobilefacenet/predict")
 async def predict(
     file: Optional[UploadFile] = File(None),
@@ -496,38 +586,64 @@ async def index():
           table { width: 100%; border-collapse: collapse; margin-top: 15px; }
           th, td { text-align: left; padding: 10px; border-bottom: 1px solid #444; }
           th { color: #888; }
+          .compare-panel { background: #2a2a2a; border-radius: 10px; padding: 24px; text-align: left; }
+          .compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+          .face-card { background: #202020; border: 1px solid #444; border-radius: 8px; padding: 16px; }
+          .face-preview { width: 100%; height: 300px; object-fit: contain; background: #111; border-radius: 6px; margin: 12px 0; }
+          .demo-actions { margin: 16px 0; }
+          .result-box { margin-top: 20px; padding: 18px; border: 1px solid #00e676; border-radius: 8px; background: #15351f; }
+          .similarity { color: #00e676; font-size: 2rem; font-family: monospace; font-weight: bold; }
+          .hint { color: #aaa; line-height: 1.5; }
+          @media (max-width: 720px) { .compare-grid { grid-template-columns: 1fr; } }
         </style>
       </head>
       <body>
         <div class="container">
           <h1>ArcFace MobileFaceNet · RPi5 + Hailo-8</h1>
+          <p class="hint">Compare two single-face images with 512D ArcFace embeddings.</p>
 
           <div class="tabs">
-            <div class="tab active" onclick="showTab('realtime')">Real-time Pose</div>
-            <div class="tab" onclick="showTab('analysis')">Local Video Analysis</div>
+            <div class="tab active" onclick="showTab('compare', this)">Face Comparison</div>
+            <div class="tab" onclick="showTab('realtime', this)">Real-time Embedding</div>
+            <div class="tab" onclick="showTab('analysis', this)">Local Video Processing</div>
           </div>
 
-          <div id="realtime" class="tab-content active">
+          <div id="compare" class="tab-content active">
+            <div class="compare-panel">
+              <div class="demo-actions">
+                <strong>Hailo official examples:</strong>
+                <button class="btn" onclick="loadDemoPair('alice_1.jpeg', 'alice_2.jpeg')">Same person · Alice</button>
+                <button class="btn" onclick="loadDemoPair('alice_1.jpeg', 'anna_1.jpeg')">Different people · Alice / Anna</button>
+              </div>
+
+              <div class="compare-grid">
+                <div class="face-card">
+                  <h3>Reference face</h3>
+                  <input type="file" id="referenceInput" accept="image/jpeg,image/png" onchange="selectImage('reference')">
+                  <img id="referencePreview" class="face-preview" alt="Reference face preview">
+                  <div id="referenceLabel" class="hint">Choose an image or an official example.</div>
+                </div>
+                <div class="face-card">
+                  <h3>Candidate face</h3>
+                  <input type="file" id="candidateInput" accept="image/jpeg,image/png" onchange="selectImage('candidate')">
+                  <img id="candidatePreview" class="face-preview" alt="Candidate face preview">
+                  <div id="candidateLabel" class="hint">Choose an image or an official example.</div>
+                </div>
+              </div>
+
+              <button id="compareButton" class="btn" onclick="compareFaces()">Compare embeddings</button>
+              <div id="compareResult" class="result-box" style="display:none"></div>
+              <p class="hint">The result is cosine similarity only. This demo deliberately does not claim an identity match because a production threshold must be calibrated for the camera, crop/alignment pipeline, and deployment data.</p>
+            </div>
+          </div>
+
+          <div id="realtime" class="tab-content">
             <div class="video-box">
-              <img id="streamImg" src="/api/video_feed" style="max-width: 100%; height: auto;">
+              <img id="streamImg" style="max-width: 100%; height: auto;">
             </div>
 
             <div class="controls">
-              <div class="control-group">
-                <label>Confidence Threshold</label>
-                <div class="slider-container">
-                  <input type="range" id="confSlider" min="0.01" max="1.0" step="0.01" value="0.25">
-                  <span id="confValue" class="value-display">0.25</span>
-                </div>
-              </div>
-
-              <div class="control-group">
-                <label>IOU Threshold (built-in NMS)</label>
-                <div class="slider-container">
-                  <input type="range" id="iouSlider" min="0.01" max="1.0" step="0.01" value="0.45">
-                  <span id="iouValue" class="value-display">0.45</span>
-                </div>
-              </div>
+              ArcFace returns one 512D embedding for each frame. Use a close, centered, single face; this standalone module does not detect or align faces.
             </div>
           </div>
 
@@ -567,47 +683,79 @@ async def index():
         </div>
 
         <script>
-          function showTab(tabId) {
+          let selectedDemos = { reference: null, candidate: null };
+
+          function showTab(tabId, tabElement) {
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.getElementById(tabId).classList.add('active');
-            event.currentTarget.classList.add('active');
+            tabElement.classList.add('active');
 
             if (tabId === 'realtime') {
                 document.getElementById('streamImg').src = '/api/video_feed';
             } else {
                 document.getElementById('streamImg').src = '';
-                refreshFileList();
+                if (tabId === 'analysis') refreshFileList();
             }
           }
 
-          const confSlider = document.getElementById('confSlider');
-          const iouSlider = document.getElementById('iouSlider');
-          const confValue = document.getElementById('confValue');
-          const iouValue = document.getElementById('iouValue');
-
-          function updateConfig() {
-            const obj_thresh = parseFloat(confSlider.value);
-            const nms_thresh = parseFloat(iouSlider.value);
-            confValue.innerText = obj_thresh.toFixed(2);
-            iouValue.innerText = nms_thresh.toFixed(2);
-
-            fetch('/api/config', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ obj_thresh, nms_thresh })
-            });
+          function setPreview(side, src, label) {
+            document.getElementById(side + 'Preview').src = src;
+            document.getElementById(side + 'Label').innerText = label;
           }
 
-          confSlider.oninput = updateConfig;
-          iouSlider.oninput = updateConfig;
+          function selectImage(side) {
+            const input = document.getElementById(side + 'Input');
+            const file = input.files[0];
+            selectedDemos[side] = null;
+            if (file) setPreview(side, URL.createObjectURL(file), file.name);
+          }
 
-          fetch('/api/config').then(res => res.json()).then(data => {
-            confSlider.value = data.obj_thresh;
-            iouSlider.value = data.nms_thresh;
-            confValue.innerText = data.obj_thresh.toFixed(2);
-            iouValue.innerText = data.nms_thresh.toFixed(2);
-          });
+          function loadDemoPair(referenceName, candidateName) {
+            selectedDemos.reference = referenceName;
+            selectedDemos.candidate = candidateName;
+            document.getElementById('referenceInput').value = '';
+            document.getElementById('candidateInput').value = '';
+            setPreview('reference', '/api/demo/' + referenceName, 'Hailo official · ' + referenceName);
+            setPreview('candidate', '/api/demo/' + candidateName, 'Hailo official · ' + candidateName);
+            compareFaces();
+          }
+
+          async function compareFaces() {
+            const referenceFile = document.getElementById('referenceInput').files[0];
+            const candidateFile = document.getElementById('candidateInput').files[0];
+            if (!referenceFile && !selectedDemos.reference) return alert('Select a reference face');
+            if (!candidateFile && !selectedDemos.candidate) return alert('Select a candidate face');
+
+            const formData = new FormData();
+            if (referenceFile) formData.append('reference', referenceFile);
+            else formData.append('reference_demo', selectedDemos.reference);
+            if (candidateFile) formData.append('candidate', candidateFile);
+            else formData.append('candidate_demo', selectedDemos.candidate);
+
+            const button = document.getElementById('compareButton');
+            const result = document.getElementById('compareResult');
+            button.disabled = true;
+            button.innerText = 'Comparing...';
+            result.style.display = 'block';
+            result.innerHTML = 'Running two Hailo inferences...';
+            try {
+              const response = await fetch('/api/models/arcface_mobilefacenet/compare', { method: 'POST', body: formData });
+              const data = await response.json();
+              if (!response.ok || !data.success) throw new Error(data.detail || data.message || 'Comparison failed');
+              result.innerHTML = `
+                <div>Cosine similarity</div>
+                <div class="similarity">${data.similarity.toFixed(4)}</div>
+                <div class="hint">Distance: ${data.distance.toFixed(4)} · Embedding: ${data.dimension}D</div>
+                <div class="hint">${data.reference} ↔ ${data.candidate}</div>
+              `;
+            } catch (error) {
+              result.innerHTML = '<span style="color:#ff5252">' + error.message + '</span>';
+            } finally {
+              button.disabled = false;
+              button.innerText = 'Compare embeddings';
+            }
+          }
 
           async function uploadVideo() {
             const fileInput = document.getElementById('videoUpload');

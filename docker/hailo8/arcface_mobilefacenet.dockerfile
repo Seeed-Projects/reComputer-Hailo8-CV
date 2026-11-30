@@ -42,4 +42,4 @@ COPY . .
 
 EXPOSE 8000
 
-CMD ["python", "web_detection.py", "--model_path", "model/arcface_mobilefacenet.hef", "--video_path", "video/test.mp4"]
+CMD ["python", "web_detection.py", "--model_path", "model/arcface_mobilefacenet.hef", "--camera_id", "-1"]
