@@ -24,7 +24,7 @@
 
 | Field | Value |
 |---|---|
-| Input | 240x320x3 uint8 BGR (aspect-preserving resize, bottom/right pad 0) |
+| Input | 240x320x3 uint8 RGB (direct resize, matching Model Zoo `face_ssd`) |
 | Output | 8 raw heads: 4 scales x {bbox 4*n, conf 2*n}; no on-chip NMS |
 | Decode | SSD (variances 10/5) + softmax over the 2 confidence channels + greedy NMS (0.3) |
 | Preview cut | 0.5 confidence (zoo eval uses 0.1) |
@@ -43,8 +43,8 @@
 | Check | Status |
 |---|---|
 | HEF loads, 8 output vstreams match the documented shapes | Pending |
-| Demo video: face boxes align | Pending |
-| Single-image REST API | Pending |
+| Official crowd/group images: face boxes align | Pending |
+| Single-image REST API and browser canvas overlay | Pending |
 | Offline video analysis | Pending |
 | USB camera | Pending |
 | Official GHCR image re-pull + run | Pending |

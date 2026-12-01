@@ -87,6 +87,11 @@ det_config = DetectionConfig()
 
 UPLOAD_DIR = "workspace/uploads"
 OUTPUT_DIR = "workspace/outputs"
+DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo")
+DEMO_IMAGES = {
+    "lightface_crowd.jpg": "Official LightFace sample: dense crowd",
+    "lightface_group.jpg": "Official LightFace sample: four faces",
+}
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -175,7 +180,7 @@ class VideoAnalyzer:
                         obj, nms = det_config.get()
                         boxes, scores = post_process_hailo(outputs, obj, nms, IMG_SIZE[1], IMG_SIZE[0])
                         if boxes is not None and len(boxes) > 0:
-                            real_boxes = unletterbox_boxes(boxes, lb_info)
+                            real_boxes = restore_boxes(boxes, lb_info)
                             h, w = frame.shape[:2]
                             real_boxes[:, [0, 2]] = np.clip(real_boxes[:, [0, 2]], 0, w - 1)
                             real_boxes[:, [1, 3]] = np.clip(real_boxes[:, [1, 3]], 0, h - 1)
@@ -274,10 +279,25 @@ async def download_video(filename: str):
 _global_model = None
 _global_co_helper = None
 
+
+def _demo_image_path(filename):
+    if filename not in DEMO_IMAGES:
+        raise HTTPException(status_code=404, detail="Unknown demo image")
+    path = os.path.join(DEMO_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Demo image is missing")
+    return path
+
+
+@app.get("/api/demo/{filename}")
+async def demo_image(filename: str):
+    return FileResponse(_demo_image_path(filename), media_type="image/jpeg")
+
 @app.post("/api/models/lightface_slim/predict")
 async def predict(
     file: Optional[UploadFile] = File(None),
     video: Optional[UploadFile] = File(None),
+    demo: Optional[str] = Form(None),
     timestamp: Optional[float] = Form(None),
     realtime: Optional[bool] = Form(False),
     conf: Optional[float] = Form(None),
@@ -288,7 +308,10 @@ async def predict(
     try:
         img = None
         source_info = ""
-        if file:
+        if demo:
+            img = cv2.imread(_demo_image_path(demo), cv2.IMREAD_COLOR)
+            source_info = DEMO_IMAGES[demo]
+        elif file:
             contents = await file.read()
             nparr = np.frombuffer(contents, np.uint8)
             img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
@@ -322,7 +345,7 @@ async def predict(
         boxes, scores = post_process_hailo(outputs, target_conf, target_iou, IMG_SIZE[1], IMG_SIZE[0])
         predictions = []
         if boxes is not None and len(boxes) > 0:
-            real_boxes = unletterbox_boxes(boxes, lb_info)
+            real_boxes = restore_boxes(boxes, lb_info)
             real_boxes[:, [0, 2]] = np.clip(real_boxes[:, [0, 2]], 0, w - 1)
             real_boxes[:, [1, 3]] = np.clip(real_boxes[:, [1, 3]], 0, h - 1)
             eff_conf = target_conf if target_conf and target_conf > 0 else _LIGHTFACE_SCORE_THRES
@@ -453,34 +476,59 @@ async def index():
           table { width: 100%; border-collapse: collapse; margin-top: 15px; }
           th, td { text-align: left; padding: 10px; border-bottom: 1px solid #444; }
           th { color: #888; }
+          .image-test { text-align: left; background: #2a2a2a; padding: 20px; border-radius: 10px; }
+          .image-stage { position: relative; display: inline-block; max-width: 100%; margin-top: 15px; background: #111; }
+          .image-stage img { display: block; max-width: 100%; height: auto; }
+          .image-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+          .result-box { margin-top: 15px; padding: 12px; border: 1px solid #00e676; border-radius: 6px; color: #00e676; }
+          .hint { color: #aaa; line-height: 1.5; }
         </style>
       </head>
       <body>
         <div class="container">
           <h1>LightFace Slim · RPi5 + Hailo-8</h1>
           <div class="tabs">
-            <div class="tab active" onclick="showTab('realtime')">Real-time Detection</div>
-            <div class="tab" onclick="showTab('analysis')">Local Video Analysis</div>
+            <div class="tab active" onclick="showTab('official', this)">Official Image Test</div>
+            <div class="tab" onclick="showTab('realtime', this)">Real-time Detection</div>
+            <div class="tab" onclick="showTab('analysis', this)">Local Video Analysis</div>
           </div>
-          <div id="realtime" class="tab-content active">
-            <div class="video-box">
-              <img id="streamImg" src="/api/video_feed" style="max-width: 100%; height: auto;">
+          <div id="official" class="tab-content active">
+            <div class="image-test">
+              <h3>Official LightFace samples</h3>
+              <p class="hint">These images come from the original Ultra-Light-Fast-Generic-Face-Detector repository.</p>
+              <button class="btn" onclick="runOfficialImage('lightface_crowd.jpg')">Dense crowd</button>
+              <button class="btn" onclick="runOfficialImage('lightface_group.jpg')">Four clear faces</button>
+              <div class="control-group">
+                <label>Or upload a JPEG/PNG</label>
+                <input type="file" id="imageUpload" accept="image/jpeg,image/png" onchange="selectTestImage()">
+              </div>
+              <div class="controls">
+                <div class="control-group">
+                  <label>Confidence Threshold</label>
+                  <div class="slider-container">
+                    <input type="range" id="confSlider" min="0.01" max="1.0" step="0.01" value="0.5">
+                    <span id="confValue" class="value-display">0.50</span>
+                  </div>
+                </div>
+                <div class="control-group">
+                  <label>NMS IOU Threshold (CPU)</label>
+                  <div class="slider-container">
+                    <input type="range" id="iouSlider" min="0.01" max="1.0" step="0.01" value="0.3">
+                    <span id="iouValue" class="value-display">0.30</span>
+                  </div>
+                </div>
+                <button id="detectButton" class="btn" onclick="runImageTest()">Detect faces</button>
+              </div>
+              <div class="image-stage">
+                <img id="testImage" alt="LightFace test input">
+                <canvas id="testCanvas"></canvas>
+              </div>
+              <div id="testResult" class="result-box" style="display:none"></div>
             </div>
-            <div class="controls">
-              <div class="control-group">
-                <label>Confidence Threshold</label>
-                <div class="slider-container">
-                  <input type="range" id="confSlider" min="0.01" max="1.0" step="0.01" value="0.5">
-                  <span id="confValue" class="value-display">0.50</span>
-                </div>
-              </div>
-              <div class="control-group">
-                <label>NMS IOU Threshold (CPU)</label>
-                <div class="slider-container">
-                  <input type="range" id="iouSlider" min="0.01" max="1.0" step="0.01" value="0.45">
-                  <span id="iouValue" class="value-display">0.40</span>
-                </div>
-              </div>
+          </div>
+          <div id="realtime" class="tab-content">
+            <div class="video-box">
+              <img id="streamImg" style="max-width: 100%; height: auto;">
             </div>
           </div>
           <div id="analysis" class="tab-content">
@@ -512,13 +560,18 @@ async def index():
           <p style="color: #888; margin-top: 20px;">Streaming via FastAPI + MJPEG | Port: 8000</p>
         </div>
         <script>
-          function showTab(tabId) {
+          let selectedDemo = null;
+
+          function showTab(tabId, tabElement) {
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.getElementById(tabId).classList.add('active');
-            event.currentTarget.classList.add('active');
+            tabElement.classList.add('active');
             if (tabId === 'realtime') { document.getElementById('streamImg').src = '/api/video_feed'; }
-            else { document.getElementById('streamImg').src = ''; refreshFileList(); }
+            else {
+              document.getElementById('streamImg').src = '';
+              if (tabId === 'analysis') refreshFileList();
+            }
           }
           const confSlider = document.getElementById('confSlider');
           const iouSlider = document.getElementById('iouSlider');
@@ -537,6 +590,71 @@ async def index():
             confSlider.value = data.obj_thresh; iouSlider.value = data.nms_thresh;
             confValue.innerText = data.obj_thresh.toFixed(2); iouValue.innerText = data.nms_thresh.toFixed(2);
           });
+
+          function clearCanvas() {
+            const canvas = document.getElementById('testCanvas');
+            canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+          }
+
+          function runOfficialImage(filename) {
+            selectedDemo = filename;
+            document.getElementById('imageUpload').value = '';
+            const image = document.getElementById('testImage');
+            image.onload = () => runImageTest();
+            image.src = '/api/demo/' + filename;
+            clearCanvas();
+          }
+
+          function selectTestImage() {
+            const file = document.getElementById('imageUpload').files[0];
+            selectedDemo = null;
+            if (!file) return;
+            const image = document.getElementById('testImage');
+            image.onload = clearCanvas;
+            image.src = URL.createObjectURL(file);
+          }
+
+          function drawPredictions(data) {
+            const image = document.getElementById('testImage');
+            const canvas = document.getElementById('testCanvas');
+            canvas.width = data.image.width;
+            canvas.height = data.image.height;
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.strokeStyle = '#00e676';
+            ctx.fillStyle = '#00e676';
+            ctx.lineWidth = Math.max(2, canvas.width / 400);
+            ctx.font = Math.max(14, canvas.width / 50) + 'px sans-serif';
+            data.predictions.forEach(prediction => {
+              const [x1, y1, x2, y2] = prediction.box;
+              ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+              ctx.fillText('face ' + prediction.confidence.toFixed(2), x1, Math.max(18, y1 - 5));
+            });
+          }
+
+          async function runImageTest() {
+            const file = document.getElementById('imageUpload').files[0];
+            if (!file && !selectedDemo) return alert('Choose an official sample or upload an image');
+            const formData = new FormData();
+            if (file) formData.append('file', file); else formData.append('demo', selectedDemo);
+            formData.append('conf', confSlider.value);
+            formData.append('iou', iouSlider.value);
+            const button = document.getElementById('detectButton');
+            const result = document.getElementById('testResult');
+            button.disabled = true; button.innerText = 'Detecting...';
+            result.style.display = 'block'; result.innerText = 'Running Hailo inference...';
+            try {
+              const response = await fetch('/api/models/lightface_slim/predict', { method: 'POST', body: formData });
+              const data = await response.json();
+              if (!response.ok || !data.success) throw new Error(data.detail || data.message || 'Detection failed');
+              drawPredictions(data);
+              result.innerText = `${data.predictions.length} face(s) detected · confidence ≥ ${parseFloat(confSlider.value).toFixed(2)} · NMS ${parseFloat(iouSlider.value).toFixed(2)}`;
+            } catch (error) {
+              result.innerText = 'Detection failed: ' + error.message;
+            } finally {
+              button.disabled = false; button.innerText = 'Detect faces';
+            }
+          }
           async function uploadVideo() {
             const fileInput = document.getElementById('videoUpload');
             if (!fileInput.files[0]) return alert('Please select a file');
@@ -577,6 +695,7 @@ async def index():
             }, 1000);
           }
           fetch('/api/video/status').then(res => res.json()).then(data => { if (data.is_processing) startStatusPolling(); });
+          runOfficialImage('lightface_group.jpg');
         </script>
       </body>
     </html>
@@ -611,12 +730,9 @@ def run_fastapi(host, port):
 # Pipeline: anchors -> SSD decode (variances 10/5) -> softmax over the two
 # confidence channels -> threshold -> greedy NMS (single "face" class).
 #
-# Preprocessing: the HEF bakes normalize_in_net (mean 127 / std 128) and this
-# compile has no in-graph bgr_to_rgb conversion, so the app feeds raw uint8
-# BGR — the zoo's face-detection pipeline reads BGR and the model's original
-# pipeline (Ultra-Light-Fast-Generic-Face-Detector) uses cv2 BGR input with
-# BGR-ordered means. The frame is resized with the aspect ratio preserved and
-# padded bottom/right with 0, matching the zoo's face-detection preprocessing.
+# Preprocessing: the HEF bakes normalize_in_net (mean 127 / std 128). The
+# Model Zoo `face_ssd` preprocessor directly resizes RGB input to 320x240;
+# the upstream ONNX demo also converts OpenCV BGR to RGB before inference.
 # ---------------------------------------------------------------------------
 
 from itertools import product as _product
@@ -804,17 +920,14 @@ def post_process_hailo(hailo_output, obj_thresh, nms_thresh, input_h, input_w):
     return boxes.astype(np.float32), kept_scores.astype(np.float32)
 
 
-def unletterbox_boxes(boxes, lb_info):
-    """Map xyxy boxes from the 240x320 aspect-preserving input back to the
-    original frame. lb_info = (scale, pad_h, pad_w) from preprocess_frame:
-    the frame was resized by `scale` (both axes) and padded bottom/right, so
-    the inverse transform is a pure division by the resize scale."""
+def restore_boxes(boxes, scale_info):
+    """Map xyxy boxes from the directly resized 320x240 input to the source."""
     if boxes is None or len(boxes) == 0:
         return boxes
-    scale, _pad_h, _pad_w = lb_info
+    scale_x, scale_y = scale_info
     out = boxes.copy().astype(np.float32)
-    out[:, [0, 2]] /= scale
-    out[:, [1, 3]] /= scale
+    out[:, [0, 2]] *= scale_x
+    out[:, [1, 3]] *= scale_y
     return out
 
 
@@ -831,25 +944,16 @@ def draw_boxes(image, boxes, scores, lb_info=None, score_thresh=_LIGHTFACE_SCORE
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
 def preprocess_frame(frame, co_helper):
-    """Aspect-ratio-preserving resize + bottom/right pad to 240x320
-    (matching the Model Zoo's face-detection preprocessing:
-    _ar_preserving_resize_and_crop, padding_color=0), keeping the frame in
-    BGR order - this compile has no in-graph bgr_to_rgb conversion and the
-    model's original pipeline reads BGR.
+    """Match Model Zoo `face_ssd`: direct resize to 320x240 and RGB input.
 
-    The HEF uses normalize_in_net (mean 127 / std 128), so the app feeds raw
-    uint8 BGR. Returns (img, (scale, pad_h, pad_w)) for un-letterboxing.
+    The HEF performs mean 127 / std 128 normalization in-net. Scale factors
+    are returned so decoded input-pixel boxes map back to the source image.
     """
     ih, iw = IMG_SIZE[1], IMG_SIZE[0]
     fh, fw = frame.shape[:2]
-    # Match tf.cond: scale by the limiting axis, then pad the other to the
-    # target (bottom/right padding, color 0).
-    scale = min(iw / fw, ih / fh)
-    new_w, new_h = int(round(fw * scale)), int(round(fh * scale))
-    resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-    img = np.zeros((ih, iw, 3), dtype=np.uint8)
-    img[:new_h, :new_w] = resized
-    return img, (scale, ih - new_h, iw - new_w)
+    resized = cv2.resize(frame, (iw, ih), interpolation=cv2.INTER_LINEAR)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    return rgb, (fw / iw, fh / ih)
 
 
 def inference_loop(cap, model, co_helper, is_video_file, target_fps):
@@ -876,7 +980,7 @@ def inference_loop(cap, model, co_helper, is_video_file, target_fps):
                 obj, nms = det_config.get()
                 boxes, scores = post_process_hailo(outputs, obj, nms, IMG_SIZE[1], IMG_SIZE[0])
                 if boxes is not None and len(boxes) > 0:
-                    real_boxes = unletterbox_boxes(boxes, lb_info)
+                    real_boxes = restore_boxes(boxes, lb_info)
                     h, w = frame.shape[:2]
                     real_boxes[:, [0, 2]] = np.clip(real_boxes[:, [0, 2]], 0, w - 1)
                     real_boxes[:, [1, 3]] = np.clip(real_boxes[:, [1, 3]], 0, h - 1)
