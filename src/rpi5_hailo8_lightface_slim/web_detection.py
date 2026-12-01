@@ -489,7 +489,6 @@ async def index():
           <h1>LightFace Slim · RPi5 + Hailo-8</h1>
           <div class="tabs">
             <div class="tab active" onclick="showTab('official', this)">Official Image Test</div>
-            <div class="tab" onclick="showTab('realtime', this)">Real-time Detection</div>
             <div class="tab" onclick="showTab('analysis', this)">Local Video Analysis</div>
           </div>
           <div id="official" class="tab-content active">
@@ -524,11 +523,6 @@ async def index():
                 <canvas id="testCanvas"></canvas>
               </div>
               <div id="testResult" class="result-box" style="display:none"></div>
-            </div>
-          </div>
-          <div id="realtime" class="tab-content">
-            <div class="video-box">
-              <img id="streamImg" style="max-width: 100%; height: auto;">
             </div>
           </div>
           <div id="analysis" class="tab-content">
@@ -567,11 +561,7 @@ async def index():
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.getElementById(tabId).classList.add('active');
             tabElement.classList.add('active');
-            if (tabId === 'realtime') { document.getElementById('streamImg').src = '/api/video_feed'; }
-            else {
-              document.getElementById('streamImg').src = '';
-              if (tabId === 'analysis') refreshFileList();
-            }
+            if (tabId === 'analysis') refreshFileList();
           }
           const confSlider = document.getElementById('confSlider');
           const iouSlider = document.getElementById('iouSlider');
